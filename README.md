@@ -64,7 +64,7 @@ rinStream.compressOldLogs(7);
     <dependency>
       <groupId>net.simplyrin.rinstream</groupId>
       <artifactId>RinStream</artifactId>
-      <version>1.4.1-java16</version>
+      <version>1.5.0-java17</version>
     </dependency>
   </dependencies>
 ```
