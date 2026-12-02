@@ -1,12 +1,25 @@
 package net.simplyrin.rinstream;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintStream;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.FileTime;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.UUID;
+import java.util.function.Consumer;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 import lombok.Getter;
 
@@ -238,13 +251,195 @@ public class RinStream extends PrintStream {
 			String time = new SimpleDateFormat("yyyy-MM-dd").format(new Date());
 			File file = new File(folder, time + "-" + i + ".log");
 
-			if (!file.exists()) {
+			// 圧縮済みのログ (.log.gz) と同じ番号は使わない
+			if (!file.exists() && !new File(folder, time + "-" + i + ".log.gz").exists()) {
 				return file;
 			}
 
 			i++;
 		}
 
+	}
+
+	/**
+	 * ログを保存するフォルダにある、古いログ (*.log) を gzip で圧縮します。 (1 日以上更新されていないログが対象)
+	 *
+	 * @return RinStream
+	 * @see #compressOldLogs(int)
+	 */
+	public RinStream compressOldLogs() {
+		return this.compressOldLogs(1);
+	}
+
+	/**
+	 * ログを保存するフォルダにある、古いログ (*.log) を gzip で圧縮します。
+	 * <ul>
+	 * <li>{@code xxx.log} は {@code xxx.log.gz} になります。(更新日時と権限は引き継ぎます)</li>
+	 * <li>{@code days} 日以上更新されていないログだけが対象です。今のログと、今日のログは圧縮しません。</li>
+	 * <li>圧縮したあとに展開して、元の大きさと一致することを確かめてから、元のファイルを消します。</li>
+	 * <li>同名の .gz がすでにあるときは飛ばします。</li>
+	 * <li>起動を待たせないように、優先度の低い別のスレッドで行います。</li>
+	 * </ul>
+	 *
+	 * @param days 何日以上更新されていないログを圧縮するか (1 より小さい値は 1 として扱います)
+	 * @return RinStream
+	 */
+	public RinStream compressOldLogs(int days) {
+		final long cutoff = System.currentTimeMillis() - Math.max(days, 1) * DAY_MILLIS;
+		final File folder = this.logFolder != null ? this.logFolder : this.getCurrentFolder();
+		final File current = this.file;
+
+		Thread thread = new Thread(() -> {
+			try {
+				CompressResult result = compress(folder, cutoff, current, message -> this.print(message));
+				if (result.count() > 0) {
+					this.print("[RinStream] 古いログ " + result.count() + " 件を圧縮しました。("
+							+ formatSize(result.before()) + " -> " + formatSize(result.after()) + ")");
+				}
+			} catch (Exception e) {
+				this.print("[RinStream] 古いログの圧縮に失敗しました: " + e);
+			}
+		}, "rinstream-log-compressor");
+		thread.setDaemon(true);
+		thread.setPriority(Thread.MIN_PRIORITY);
+		thread.start();
+		return this;
+	}
+
+	private File getCurrentFolder() {
+		File folder = this.file.getAbsoluteFile().getParentFile();
+		return folder != null ? folder : new File(".");
+	}
+
+	private static final long DAY_MILLIS = 24L * 60 * 60 * 1000;
+
+	private static final String LOG_SUFFIX = ".log";
+	private static final String GZ_SUFFIX = ".gz";
+	private static final String TMP_SUFFIX = ".gz.tmp";
+
+	/**
+	 * 古いログを圧縮した結果
+	 *
+	 * @param count  圧縮したログの数
+	 * @param before 圧縮する前の合計サイズ (バイト)
+	 * @param after  圧縮したあとの合計サイズ (バイト)
+	 */
+	public record CompressResult(int count, long before, long after) {
+	}
+
+	/**
+	 * {@code folder} にある *.log のうち、{@code cutoff} (エポックミリ秒) より前に更新されたものを、同じスレッドで圧縮します。
+	 * 仕組みは {@link #compressOldLogs(int)} と同じです。
+	 *
+	 * @param folder  ログのフォルダ
+	 * @param cutoff  これより前に更新されたログが対象
+	 * @param exclude 圧縮しないファイル (今書き込んでいるログなど)。なければ null
+	 * @param log     飛ばした / 失敗したときのメッセージの出力先。なければ null
+	 */
+	public static CompressResult compress(File folder, long cutoff, File exclude, Consumer<String> log) {
+		File[] files = folder.listFiles();
+		if (files == null) {
+			return new CompressResult(0, 0, 0);
+		}
+
+		// 前回、途中で終了して残った一時ファイルは消す (圧縮は 1 つずつ行うので、今は使われていない)
+		for (File file : files) {
+			if (file.isFile() && file.getName().endsWith(TMP_SUFFIX)) {
+				file.delete();
+			}
+		}
+
+		File[] targets = Arrays.stream(files)
+				.filter(file -> file.isFile() && file.getName().endsWith(LOG_SUFFIX) && file.lastModified() < cutoff)
+				.filter(file -> exclude == null || !file.getAbsoluteFile().equals(exclude.getAbsoluteFile()))
+				.sorted(Comparator.comparing(File::getName))
+				.toArray(File[]::new);
+
+		int count = 0;
+		long before = 0;
+		long after = 0;
+
+		for (File file : targets) {
+			File gz = new File(folder, file.getName() + GZ_SUFFIX);
+			if (gz.exists()) {
+				if (log != null) {
+					log.accept("[RinStream] " + gz.getName() + " がすでにあるため、" + file.getName() + " は圧縮しません。");
+				}
+				continue;
+			}
+
+			try {
+				long size = file.length();
+				compressFile(file, gz);
+				count++;
+				before += size;
+				after += gz.length();
+			} catch (Exception e) {
+				if (log != null) {
+					log.accept("[RinStream] " + file.getName() + " の圧縮に失敗しました: " + e);
+				}
+			}
+		}
+
+		return new CompressResult(count, before, after);
+	}
+
+	/**
+	 * file を gz に圧縮して、確かめてから file を消します。失敗したら、元のファイルは残します。
+	 */
+	private static void compressFile(File file, File gz) throws IOException {
+		File tmp = new File(gz.getParentFile(), file.getName() + TMP_SUFFIX);
+		long original = file.length();
+		long modified = file.lastModified();
+
+		try {
+			try (InputStream input = new FileInputStream(file);
+					OutputStream output = new GZIPOutputStream(new FileOutputStream(tmp))) {
+				input.transferTo(output);
+			}
+
+			// 展開して、元の大きさと一致することを確かめる
+			long restored;
+			try (InputStream input = new GZIPInputStream(new FileInputStream(tmp))) {
+				restored = input.transferTo(OutputStream.nullOutputStream());
+			}
+			if (restored != original) {
+				throw new IOException("展開した大きさ (" + restored + ") が元の大きさ (" + original + ") と違います");
+			}
+
+			// 更新日時と権限は、元のファイルのものにする
+			Files.setLastModifiedTime(tmp.toPath(), FileTime.fromMillis(modified));
+			try {
+				Files.setPosixFilePermissions(tmp.toPath(), Files.getPosixFilePermissions(file.toPath()));
+			} catch (UnsupportedOperationException e) {
+				// Windows など、権限を引き継げない環境は、そのまま
+			}
+
+			try {
+				Files.move(tmp.toPath(), gz.toPath(), StandardCopyOption.ATOMIC_MOVE);
+			} catch (AtomicMoveNotSupportedException e) {
+				Files.move(tmp.toPath(), gz.toPath());
+			}
+		} catch (IOException | RuntimeException e) {
+			tmp.delete();
+			throw e;
+		}
+
+		if (!file.delete()) {
+			// 消せなかった (ほかのプログラムが開いているなど) ときは、圧縮したほうを消して、次にやり直せるようにする
+			gz.delete();
+			throw new IOException("元のファイルを消せませんでした");
+		}
+	}
+
+	private static String formatSize(long bytes) {
+		if (bytes >= 1024 * 1024) {
+			return String.format("%.1f MB", bytes / 1024.0 / 1024.0);
+		}
+		if (bytes >= 1024) {
+			return String.format("%.1f KB", bytes / 1024.0);
+		}
+		return bytes + " B";
 	}
 
 	public RinStream enableError() {

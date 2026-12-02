@@ -30,6 +30,22 @@ public static void main(String[] args) {
 }
 ```
 
+# 古いログの圧縮
+`setSaveLog(true)` で保存した古いログ (`logs` フォルダの `*.log`) を、gzip で `*.log.gz` に圧縮できます。
+```Java
+RinStream rinStream = new RinStream().setSaveLog(true);
+
+// 1 日以上更新されていないログを、別のスレッドで圧縮する (今日のログと、今書き込んでいるログは圧縮しない)
+rinStream.compressOldLogs();
+
+// 7 日以上更新されていないログだけを圧縮する
+rinStream.compressOldLogs(7);
+```
+- 圧縮したあとに展開して、元の大きさと一致することを確かめてから、元のファイルを消します。失敗したときは、元のファイルを残します。
+- 更新日時と権限は引き継ぎます。同名の `.gz` がすでにあるときは飛ばします。
+- ログ名の連番 (`yyyy-MM-dd-N.log`) は、圧縮済みの `.log.gz` と同じ番号を使いません。
+- 起動を待たせないように、優先度の低い別のスレッドで行います。同じスレッドで行いたいときは、`RinStream.compress(folder, cutoff, exclude, log)` を使います。
+
 # Maven
 - Repository
 ```XML
