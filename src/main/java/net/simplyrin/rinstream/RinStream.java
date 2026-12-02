@@ -291,13 +291,13 @@ public class RinStream extends PrintStream {
 
 		Thread thread = new Thread(() -> {
 			try {
-				CompressResult result = compress(folder, cutoff, current, message -> this.print(message));
+				CompressResult result = compress(folder, cutoff, current, message -> this.println(message));
 				if (result.count() > 0) {
-					this.print("[RinStream] 古いログ " + result.count() + " 件を圧縮しました。("
+					this.println("[RinStream] 古いログ " + result.count() + " 件を圧縮しました。("
 							+ formatSize(result.before()) + " -> " + formatSize(result.after()) + ")");
 				}
 			} catch (Exception e) {
-				this.print("[RinStream] 古いログの圧縮に失敗しました: " + e);
+				this.println("[RinStream] 古いログの圧縮に失敗しました: " + e);
 			}
 		}, "rinstream-log-compressor");
 		thread.setDaemon(true);
